@@ -1,0 +1,55 @@
+板载 4 按键 + 4 LED：PL 中断异步响应 + ipywidgets 交互 + plotly 动态显示（驱动层 + 前面板分层）
+
+【案例背景】
+本案例在 bkb220（Zynq-7020）上实现"物理按键 → PL 中断 → PS 异步响应 → 界面动态显示"的
+完整闭环，并叠加"按键按下沿自动触发对应 LED 按 50 ms 节奏闪烁 10 次"的交互。
+
+【分层架构】
+本案例采用「驱动层 + 前面板 + 编排层」三层结构，而非把所有代码堆在一个 Notebook 里：
+
+  btnLeds_driver.py   驱动层：Overlay 加载、MMIO 寄存器、PL 中断（UIO）异步监听、
+                      按键状态机（含按下沿检测）、LED 输出与闪烁引擎。
+                      刻意不导入 ipywidgets / plotly，可脱离 Jupyter 单独运行与自动化测试。
+
+  btnLeds_panel.py    前面板层：ipywidgets 交互控件 + plotly 动态图形 + 显示刷新循环。
+                      不直接访问寄存器，只消费驱动层数据。
+
+  btn_key_irq_plotly.ipynb
+                      编排层：导入两层、连接事件、自检、实时观测。
+
+  btnLeds_wrapper.bit / .hwh
+                      预编译位流，Notebook 会自动在当前目录与 overlay/ 下探测。
+  btnLeds_bd.svg/png  Vivado Block Design 官方导出图。
+
+【硬件与极性（均为板卡实测结论）】
+axi_gpio_0 @ 0x41200000  4 位输入 + 中断  btns_4bits_tri_i[3:0] (R18/T17/R14/P14)
+axi_gpio_1 @ 0x41210000  4 位输出        leds_4bits_tri_o[3:0] (W13/V12/W19/W18)
+
+  按键：高有效 —— 空闲 GPIO_DATA=0x0，按下对应位为 1
+  LED ：高电平点亮 —— 写 0xF 时 4 个物理 LED 全亮，写 0x0 全灭
+        （同板 logic_dut 工程 RTL leds = ~(sw_btns|板载btns) 亦为 1=亮）
+
+【中断链路】
+axi_gpio_0/ip2intc_irpt (LEVEL_HIGH) → PS IRQ_F2P[0] → /dev/uio0
+中断寄存器：GIER=0x11C (bit31 全局使能)、IP_ISR=0x120 (bit0 写1清)、IP_IER=0x128 (bit0)
+用 pynq.uio.UioController 把 UIO 句柄注册进 Jupyter 主事件循环，await event.wait() 挂起等待，
+全程零轮询、无扫描线程。
+
+【运行方法】
+1. 把本目录的全部文件放到板卡同一个目录下，例如
+   /home/xilinx/jupyter_notebooks/btnLeds/pynq_plotly_btnLeds/
+   （btn_key_irq_plotly.ipynb、btnLeds_driver.py、btnLeds_panel.py、bit、hwh 放在一起）
+2. 板卡 Jupyter 以 root 运行（/dev/uio0 权限需要），依次运行 Notebook 全部单元
+3. 第 3 节启动前面板后可点击 LED0~LED3 按钮控制物理 LED；
+   第 6 节按压板卡 PL 按键，按键面板即时刷新，对应 LED 自动闪烁 50 ms × 10 次
+
+【实现要点与踩坑】
+* LED 闪烁的硬件节奏由驱动层独立 threading.Thread + Event.wait(50ms) 精确定时，
+  线程内只写 MMIO，绝不触碰 ipywidgets/FigureWidget —— 后台线程改 widget 会阻塞 comm，
+  并把 50 ms 相位拉长到 100 ms 以上（板卡实测 update_led_panel 13 ms + update_led_wave 15 ms）。
+* 界面刷新统一由前面板层 display_loop() 在 Jupyter 主事件循环按版本号节流合并完成。
+* 自检采样必须用独立线程：用 asyncio 在主事件循环采样会被 plotly 刷新饿死，只能采到 3~4 次翻转。
+* 若 PYNQ 提示 ip_dict 里缺少 axi_gpio_1，说明命中了旧位流的元数据缓存，
+  删除 /home/xilinx/pynq/pl_server/_current_metadata.pkl 与 global_pl_state.json 后重启内核。
+* Python 的 % 格式化不支持 %04b 二进制宽度，需用 format(v, "04b")。
+* 极性务必实测（写 0xF 观察是全亮还是全灭），不要照搬文档里的"反例"结论。
