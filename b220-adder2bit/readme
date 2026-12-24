@@ -1,0 +1,86 @@
+2 位加法器：纯软件版（adder2bit.ipynb）+ 硬件版（adder2bit_hw.ipynb）
+
+【本目录两套案例】
+  adder2bit.ipynb        纯软件版：纯软件模拟 always @(posedge clk) sum <= A + B;
+                         ipywidgets + plotly（真值表热力图 + 时序波形）
+  adder2bit_hw.ipynb     硬件版：真实 PL 加法器（Vivado 工程 adder2bits）；
+                         PL 中断响应 + ipywidgets + plotly 动态显示按键与板上 LED
+  soft_adder.py          纯软件版驱动层（零 UI、零硬件依赖）
+  soft_panel.py          纯软件版前面板层
+  adder_hw.py            硬件版驱动层（Overlay/MMIO/UIO中断/按键状态机/sum读回）
+  adder_panel.py         硬件版前面板层
+  overlay/               硬件版位流与 HWH（adder2bits_wrapper.bit / .hwh）
+  executed/              板卡实测执行版（含输出）
+  adder2bits_bd.png      Vivado Block Design 图（用户提供的截图，已含高亮）
+
+【纯软件版要点】
+  接口：A[1:0]、B[1:0] 输入，sum[2:0] 输出，clk 输入（仅上升沿更新输出）
+  真值表：A∈[0,3]  B∈[0,3]  sum∈[0,6]（3+3=6，2 位会溢出）；越界写入自动截断
+  演示重点：输入变了输出不变 -> 等上升沿才更新（"有未采样的输入变化"提示）
+  板卡实测：EXIT=0、0 错误、3 个 widget 视图；真值表 16 组全对；
+            上升沿语义自检通过；自动时钟 0.6 s 内 6 个上升沿；界面一致性校验通过
+
+【硬件版硬件事实（Vivado 工程 adder2bits，BD 名沿用 btnLeds）】
+  adder_input  @ 0x41200000   4 位全输入 + 中断
+      xlconcat_0 把 A 接 In0、B 接 In1 => A 在低 2 位、B 在高 2 位
+      dout[3:0] = {B[1:0], A[1:0]}
+  axi_gpio_sum @ 0x41210000   3 位全输入（无中断），读回 c_addsub_0/S = sum[2:0]
+  c_addsub_0   加法器 IP（xilinx.com:ip:c_addsub:12.0），CLK 取自 FCLK_CLK0
+
+  按键引脚：A[0]=R18  A[1]=T17  B[0]=R14  B[1]=P14
+  输出引脚：sum[0]=W13  sum[1]=V12  sum[2]=W19（直连板上 LED，不经 GPIO）
+
+  ⚠️ 本工程没有 GPIO 输出：sum 是加法器顶层输出端口，PS 只能读回 sum。
+
+【极性（板卡实测）】
+  按键：高有效（空闲 GPIO_DATA=0x0，按下对应位为 1）
+  板上 LED：高电平点亮（写 0xF 时 4 个 LED 全亮，与 btnLeds 案例同引脚）
+
+【硬件版数据通路】
+  A[1:0],B[1:0]（PL 按键）-> xlconcat_0 -> adder_input/gpio_io_i ->（PS 读）-> A/B
+       adder_input/ip2intc_irpt -> PS IRQ_F2P[0] -> /dev/uio0 ->（零轮询异步监听）
+  A/B -> c_addsub_0 -> S[2:0] -> axi_gpio_sum/gpio_io_i ->（PS 读）-> sum
+                    -> 顶层 sum[2:0] 输出端口 -> 板上 LED
+
+【运行方法（硬件版）】
+1. 把 adder2bit/ 下文件与 overlay/ 一起放到板卡，例如
+   /home/xilinx/jupyter_notebooks/adder2bit/
+2. 板卡 Jupyter 以 root 运行，打开 adder2bit_hw.ipynb 依次运行全部单元
+3. 第 3 节出现界面后按压 PL 按键：
+   A[0]/A[1] 改加数 A，B[0]/B[1] 改加数 B；
+   每次按键变化 -> PL 拉高 ip2intc_irpt -> PS IRQ_F2P[0] -> /dev/uio0 ->
+   按键面板即时刷新，板上 LED 随 sum 变化
+4. 第 5 节 show_status() 可核对 Linux IRQ、UIO event、寄存器与 sum 一致性
+
+【板卡实测结果（硬件版）】
+  * nbconvert --execute EXIT=0、0 错误、4 个 widget 视图
+  * 拼接顺序断言通过：A=1 B=2 -> raw=0b1001（A 低 2 位、B 高 2 位）
+  * 注入段 4 次变化全部被捕获（irq#1~#4）
+  * 硬件端到端 6 次采样：PL 加法器输出 sum == (A+B)&7 全部一致
+  * 真实 PL 中断已触发：fabric IRQ 1->2、UIO event 1->2，
+    寄存器 GIER=0x80000000 IP_IER=0x00000001，UIO 监听与显示任务 alive=True
+
+【重要教训：软件注入改变不了 PL 逻辑】
+  A/B 是顶层物理引脚，PL 加法器直接取自引脚电平。PS 侧注入只改 PS 读到的值：
+    * 注入后 sum 不会跟着变 -> 不能断言"注入 A/B 后 sum == A+B"
+    * 注入也不触发 PL 中断（引脚电平未变），实测 fabric 计数不涨、IP_ISR 会置位
+  正确的端到端校验：同时读 adder_input（物理 A/B）与 axi_gpio_sum（PL 算出的 sum），
+  两者同源于物理引脚，故 sum == (A+B)&7 恒成立，这条断言才真正验证了 PL 加法器。
+
+【上板改造提示】
+纯软件版与硬件版共用同一套「驱动层 + 前面板层 + 编排层」结构：
+把 always @(posedge clk) sum <= A + B; 写成 RTL 后，
+只需把"输入设置"改成写 GPIO、"上升沿"改成 GPIO 中断回调，
+软件模型与界面可原样复用——这正是分层的价值。
+
+【踩坑】
+  * Python 的 % 格式化不支持 %02b/%03b 二进制宽度，需用 format(v, "02b")
+  * pending 判定不能用"输入值是否等于输出锁存时的输入"（复位会让它误判），
+    应用输入版本号与采样版本号比较
+  * plotly 的 layout.annotations 是独立副本：改本地 dict 不会同步到图形，
+    必须通过 fig.layout.annotations[0].x = ... 修改（真值表高亮曾因此失效）
+  * 显示刷新必须在主事件循环；后台线程直接改 widget 会导致 comm 更新丢失
+  * 驱动层要 import asyncio（start_irq_listener 依赖）
+  * inject_inputs 需同时更新按键状态机，否则 snapshot() 读到旧值
+  * show_status() 里 raw 已是格式化字符串就别再用 %x
+  * 下载位流会触发板卡重启（板卡自身现象），等恢复后重跑
